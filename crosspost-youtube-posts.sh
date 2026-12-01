@@ -382,7 +382,7 @@ for renderer, post in find_posts(data):
         if items:
             poll_html += "<ul>" + "".join(items) + "</ul>"
         if poll_html:
-            poll_html = f"<h3>OPTIONS FOR THE {'QUIZ' if is_quiz else 'POLL'}</h3>" + poll_html
+            poll_html = f"<h2>{'QUIZ' if is_quiz else 'POLL'} OPTIONS</h2>" + poll_html
         if is_quiz:
             post_type = "quiz"
         else:
@@ -410,6 +410,13 @@ for renderer, post in find_posts(data):
         # Unknown attachment type: don't try to recreate, just link to it.
         post_type, recreatable = "post", False
 
+    body_html = ""
+    if recreatable:
+        text_html = runs_to_html(runs)
+        if text_html:
+            body_html = "<h2>POST BODY</h2>" + text_html
+        body_html += poll_html
+
     has_ghost_domain_link = bool(ghost_domain) and ghost_domain in json.dumps(post).lower()
 
     print(json.dumps({
@@ -417,7 +424,7 @@ for renderer, post in find_posts(data):
         "first_line": first_line,
         "post_type": post_type,
         "recreatable": recreatable,
-        "body_html": (runs_to_html(runs) + poll_html) if recreatable else "",
+        "body_html": body_html,
         # One line per image (in post order), each a space-separated list of
         # download candidates, best first.
         "images": "\n".join(" ".join(c) for c in images),
@@ -552,13 +559,14 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 
   if [[ "$RECREATABLE" == "True" ]]; then
     # Recreate the post in Ghost: text, attached video, all images (the first
-    # is also used as the cover) or the poll/quiz choices. A plain link back to the
-    # original goes at the top, above a "RECREATION OF THE POST" header.
+    # is also used as the cover) or the poll/quiz choices, each section under
+    # its own header. A plain link back to the original goes at the top.
     HTML_BODY="$BODY_TEXT_HTML"
 
     if [[ -n "$VIDEO_ID" ]]; then
       VIDEO_TITLE_HTML="$(printf '%s' "${VIDEO_TITLE:-YouTube video}" | html_escape)"
       HTML_BODY+="
+<h2>POST VIDEO</h2>
 <figure class=\"kg-card kg-embed-card\"><iframe width=\"200\" height=\"113\" src=\"https://www.youtube.com/embed/${VIDEO_ID}?feature=oembed\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen title=\"${VIDEO_TITLE_HTML}\"></iframe></figure>"
     fi
 
@@ -578,6 +586,10 @@ print(body)' "$HTML_BODY" "${GHOST_IMAGES[@]}")"
         fi
         ;;
       *)
+        if [[ "${#GHOST_IMAGES[@]}" -gt 0 ]]; then
+          HTML_BODY+="
+<h2>POST IMAGES</h2>"
+        fi
         for img_url in "${GHOST_IMAGES[@]}"; do
           HTML_BODY+="
 <figure class=\"kg-card kg-image-card\"><img src=\"$(printf '%s' "$img_url" | html_escape)\" class=\"kg-image\" alt=\"\" loading=\"lazy\"></figure>"
@@ -588,7 +600,6 @@ print(body)' "$HTML_BODY" "${GHOST_IMAGES[@]}")"
 
     HTML_BODY="<p><a href=\"${POST_URL_HTML}\">${LINK_TEXT}</a></p>
 <hr>
-<h2>RECREATION OF THE POST</h2>
 ${HTML_BODY}"
   else
     HTML_BODY="$BOOKMARK_HTML"
