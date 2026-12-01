@@ -42,7 +42,7 @@ Checks YouTube for new Community posts and cross-posts them to Ghost.
 - Uses the first line of the YouTube post text as the Ghost subtitle.
 - Recreates text, image, multi-image, and video posts natively in Ghost:
   - Post text becomes paragraphs (keeping links, bold, and italics).
-  - The first image (full resolution, uncropped) becomes the feature image; any further images go in the body.
+  - All images (full resolution, uncropped) go in the body; the first is also used as the feature image.
   - An attached video is embedded.
   - A bookmark card linking to the original YouTube post goes at the bottom.
 - Polls, quizzes, shared posts, and anything it doesn't recognise are posted as just a bookmark card linking to YouTube (with the first image, if any, as the feature image).

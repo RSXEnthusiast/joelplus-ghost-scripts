@@ -523,8 +523,8 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 </figure>"
 
   if [[ "$RECREATABLE" == "True" ]]; then
-    # Recreate the post in Ghost: text, attached video, any images after the
-    # first (the first is the cover), then a link back to the original.
+    # Recreate the post in Ghost: text, attached video, all images (the first
+    # is also used as the cover), then a link back to the original.
     HTML_BODY="$BODY_TEXT_HTML"
 
     if [[ -n "$VIDEO_ID" ]]; then
@@ -533,7 +533,7 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 <figure class=\"kg-card kg-embed-card\"><iframe width=\"200\" height=\"113\" src=\"https://www.youtube.com/embed/${VIDEO_ID}?feature=oembed\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen title=\"${VIDEO_TITLE_HTML}\"></iframe></figure>"
     fi
 
-    for img_url in "${GHOST_IMAGES[@]:1}"; do
+    for img_url in "${GHOST_IMAGES[@]}"; do
       HTML_BODY+="
 <figure class=\"kg-card kg-image-card\"><img src=\"$(printf '%s' "$img_url" | html_escape)\" class=\"kg-image\" alt=\"\" loading=\"lazy\"></figure>"
     done
