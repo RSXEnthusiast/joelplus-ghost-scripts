@@ -43,8 +43,15 @@ case "$GHOST_VISIBILITY" in
 esac
 GHOST_EMAIL_SEGMENT="${YOUTUBE_GHOST_EMAIL_SEGMENT:-$DEFAULT_EMAIL_SEGMENT}"
 
-BOOKMARK_ICON="${YOUTUBE_BOOKMARK_ICON:-https://joelplus.com/YT-Icon.png}"
-BOOKMARK_THUMBNAIL="${YOUTUBE_BOOKMARK_THUMBNAIL:-https://joelplus.com/default-thumbnail-thing}"
+# Icon shown in the bookmark card linking back to YouTube. Leave unset to have
+# the script upload YT_Icon.png (next to this script) to Ghost once and reuse
+# that URL (cached in ICON_CACHE_FILE).
+BOOKMARK_ICON="${YOUTUBE_BOOKMARK_ICON:-}"
+ICON_SOURCE_FILE="$SCRIPT_SOURCE_DIR/YT_Icon.png"
+ICON_CACHE_FILE="$SCRIPT_SOURCE_DIR/youtube-bookmark-icon-url.txt"
+# Thumbnail for the bookmark card when the post has no image. Leave unset to
+# show no thumbnail.
+BOOKMARK_THUMBNAIL="${YOUTUBE_BOOKMARK_THUMBNAIL:-}"
 
 for var in CHANNEL_ID GHOST_URL GHOST_ADMIN_KEY; do
   if [[ -z "${!var}" ]]; then
@@ -59,6 +66,97 @@ GHOST_DOMAIN="${GHOST_URL#*://}"
 GHOST_DOMAIN="${GHOST_DOMAIN%%/*}"
 
 touch "$SEEN_FILE"
+
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+url_is_reachable() {
+  curl -sfL -o /dev/null --max-time 20 "$1"
+}
+
+# Upload a local image file to Ghost. Prints the Ghost-hosted URL.
+# $1 = file, $2 = content type, $3 = filename (without extension)
+upload_image_to_ghost() {
+  local file="$1" ctype="$2" name="$3" ext response status body
+  case "$ctype" in
+    image/png)  ext="png" ;;
+    image/gif)  ext="gif" ;;
+    image/webp) ext="webp" ;;
+    *)          ext="jpg" ;;
+  esac
+
+  response="$(curl -s -w '\nHTTP_STATUS:%{http_code}\n' \
+    -X POST "$GHOST_URL/ghost/api/admin/images/upload/" \
+    -H "Authorization: Ghost $TOKEN" \
+    -F "file=@${file};filename=${name}.${ext};type=${ctype}" \
+    -F "purpose=image")"
+
+  status="$(printf '%s' "$response" | sed -n 's/^HTTP_STATUS://p')"
+  body="$(printf '%s' "$response" | sed '/^HTTP_STATUS:/d')"
+
+  if [[ "$status" != "201" ]]; then
+    echo "WARNING: Ghost image upload failed with HTTP $status: $body" >&2
+    return 1
+  fi
+
+  printf '%s' "$body" | json_get "['images'][0]['url']"
+}
+
+# Download a YouTube image (trying each space-separated candidate URL in
+# order, full resolution first) and re-host it on Ghost. Prints the Ghost URL,
+# or the best YouTube URL if the download/upload didn't work, or nothing.
+# $1 = candidate URLs, $2 = filename (without extension)
+rehost_image() {
+  local candidates="$1" name="$2" file url ctype
+  file="$WORK_DIR/image"
+
+  for url in $candidates; do
+    ctype="$(curl -sL --fail --max-time 60 -o "$file" -w '%{content_type}' "$url" 2>/dev/null)" || continue
+    ctype="${ctype%%;*}"
+    [[ "$ctype" == image/* ]] || continue
+
+    if upload_image_to_ghost "$file" "$ctype" "$name"; then
+      return 0
+    fi
+    echo "WARNING: hot-linking YouTube image instead: $url" >&2
+    printf '%s\n' "$url"
+    return 0
+  done
+
+  echo "WARNING: could not download any version of image $name" >&2
+  printf '%s\n' "${candidates%% *}"
+}
+
+# Work out which icon URL to use in the bookmark card. Prints it, or nothing
+# if no working icon could be found (the card is then rendered without one).
+resolve_bookmark_icon() {
+  local cached url
+
+  if [[ -n "$BOOKMARK_ICON" ]]; then
+    if url_is_reachable "$BOOKMARK_ICON"; then
+      printf '%s\n' "$BOOKMARK_ICON"
+      return
+    fi
+    echo "WARNING: YOUTUBE_BOOKMARK_ICON ($BOOKMARK_ICON) doesn't load; falling back to uploading $(basename "$ICON_SOURCE_FILE")." >&2
+  fi
+
+  if [[ -s "$ICON_CACHE_FILE" ]]; then
+    cached="$(head -n 1 "$ICON_CACHE_FILE")"
+    if url_is_reachable "$cached"; then
+      printf '%s\n' "$cached"
+      return
+    fi
+  fi
+
+  if [[ -f "$ICON_SOURCE_FILE" ]] && url="$(upload_image_to_ghost "$ICON_SOURCE_FILE" "image/png" "youtube-icon")"; then
+    printf '%s\n' "$url" > "$ICON_CACHE_FILE"
+    printf '%s\n' "$url"
+    return
+  fi
+
+  echo "WARNING: no bookmark icon available; the YouTube link card will have no icon." >&2
+}
+
 
 base64url() {
   openssl base64 -A | tr '+/' '-_' | tr -d '='
@@ -103,10 +201,8 @@ if [[ "$TEST_MODE" -eq 1 ]]; then
   echo "TEST MODE: posts will be created as drafts only. No publishing, no emails."
 fi
 
-HTML="$(curl -L -s "https://www.youtube.com/channel/${CHANNEL_ID}/posts")"
-
-HTML_TMP="$(mktemp)"
-printf '%s' "$HTML" > "$HTML_TMP"
+HTML_TMP="$WORK_DIR/page.html"
+curl -L -s "https://www.youtube.com/channel/${CHANNEL_ID}/posts" > "$HTML_TMP"
 
 mapfile -t POST_ROWS < <(
   python3 - "$HTML_TMP" "$GHOST_DOMAIN" <<'PY'
@@ -114,149 +210,209 @@ import html as html_lib
 import json
 import re
 import sys
+from urllib.parse import parse_qs, urlparse
 
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
-    html = f.read()
+    page = f.read()
 
 ghost_domain = sys.argv[2].lower()
 
-matches = list(re.finditer(r'postId":"([^"]+)"', html))
+# The posts tab embeds all post data as a JSON object assigned to ytInitialData.
+m = re.search(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*', page)
+if not m:
+    sys.exit(0)
+try:
+    data, _ = json.JSONDecoder().raw_decode(page, m.end())
+except ValueError:
+    sys.exit(0)
+
+POST_KEYS = ("backstagePostRenderer", "sharedPostRenderer")
+
+
+def find_posts(node, parent_key=None):
+    """Yield (renderer_key, post_dict) in page order (newest first)."""
+    if isinstance(node, dict):
+        if parent_key in POST_KEYS or ("postId" in node and parent_key not in POST_KEYS):
+            if "postId" in node:
+                yield parent_key, node
+                return  # don't descend: a shared post nests someone else's post
+        for k, v in node.items():
+            yield from find_posts(v, k)
+    elif isinstance(node, list):
+        for v in node:
+            yield from find_posts(v, parent_key)
+
+
+FIFE_HOSTS = ("ggpht.com", "googleusercontent.com")
+
+
+def image_candidates(image):
+    """Return download candidates for a thumbnails object, best first.
+
+    YouTube serves post images from its image CDN with size/crop parameters
+    after the first '=' (e.g. '=s1080-c-fcrop64=...' gives a square crop).
+    Replacing them with '=s0' returns the original, uncropped upload.
+    """
+    thumbs = (image or {}).get("thumbnails") or []
+    if not thumbs:
+        return []
+    best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+    url = best.get("url") or ""
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url:
+        return []
+    cands = []
+    host = urlparse(url).netloc
+    if any(host.endswith(h) for h in FIFE_HOSTS) and "=" in url:
+        base = url.split("=", 1)[0]
+        cands += [base + "=s0", base + "=s4096"]
+    cands.append(url)
+    return cands
+
+
+def link_for(endpoint):
+    if not endpoint:
+        return None
+    url = (endpoint.get("urlEndpoint") or {}).get("url") or (
+        ((endpoint.get("commandMetadata") or {}).get("webCommandMetadata") or {}).get("url")
+    )
+    if not url:
+        return None
+    if url.startswith("/"):
+        url = "https://www.youtube.com" + url
+    p = urlparse(url)
+    if p.netloc.endswith("youtube.com") and p.path == "/redirect":
+        q = parse_qs(p.query).get("q")
+        if q:
+            url = q[0]
+    return url
+
+
+def text_runs(content):
+    if not content:
+        return []
+    if "runs" in content:
+        return content["runs"]
+    if "simpleText" in content:
+        return [{"text": content["simpleText"]}]
+    return []
+
+
+def runs_to_html(runs):
+    """Turn YouTube text runs into Ghost-friendly <p> paragraphs."""
+    lines = [[]]  # each line: list of (raw_text, html_fragment)
+    for run in runs:
+        href = link_for(run.get("navigationEndpoint"))
+        for i, part in enumerate((run.get("text") or "").split("\n")):
+            if i > 0:
+                lines.append([])
+            if not part:
+                continue
+            if href and part.endswith("...") and not href.startswith("https://www.youtube.com/"):
+                part = href
+            frag = html_lib.escape(part)
+            if run.get("bold"):
+                frag = f"<strong>{frag}</strong>"
+            if run.get("italics"):
+                frag = f"<em>{frag}</em>"
+            if href:
+                frag = f'<a href="{html_lib.escape(href, quote=True)}">{frag}</a>'
+            lines[-1].append((part, frag))
+
+    paragraphs, current = [], []
+    for line in lines:
+        if "".join(raw for raw, _ in line).strip():
+            current.append("".join(frag for _, frag in line))
+        elif current:
+            paragraphs.append(current)
+            current = []
+    if current:
+        paragraphs.append(current)
+    return "".join("<p>" + "<br>".join(p) + "</p>" for p in paragraphs)
+
+
 seen = set()
-
-def detect_post_type(block, image_candidates):
-    b = block.lower()
-
-    quiz_markers = [
-        "quizrenderer",
-        "quizquestion",
-        "correctanswer",
-        "correct_answer",
-    ]
-
-    poll_markers = [
-        "pollrenderer",
-        "pollstatusrenderer",
-        "pollchoice",
-        "pollchoiceborder",
-        "pollheader",
-    ]
-
-    image_poll_markers = [
-        "imagepoll",
-        "image_poll",
-        "postimagepoll",
-        "pollimage",
-        "pollthumbnail",
-    ]
-
-    if any(marker in b for marker in quiz_markers):
-        return "quiz"
-
-    is_poll = any(marker in b for marker in poll_markers)
-
-    if is_poll:
-        if any(marker in b for marker in image_poll_markers):
-            return "image_poll"
-
-        large_image_count = len([x for x in image_candidates if x[0] >= 200 * 100])
-        if large_image_count >= 2:
-            return "image_poll"
-
-        return "poll"
-
-    return "post"
-
-for idx, match in enumerate(matches):
-    post_id = match.group(1)
-
-    if post_id in seen:
+for renderer, post in find_posts(data):
+    post_id = post.get("postId")
+    if not post_id or post_id in seen:
         continue
     seen.add(post_id)
 
-    start = match.start()
-    end = matches[idx + 1].start() if idx + 1 < len(matches) else len(html)
-    block = html[start:end]
+    runs = text_runs(post.get("contentText") or post.get("content"))
+    text = "".join(r.get("text", "") for r in runs)
+    first_line = text.strip().splitlines()[0] if text.strip() else "YouTube Community Post"
 
-    first_line = "YouTube Community Post"
+    attachment = post.get("backstageAttachment") or {}
+    images = []
+    video_id = ""
+    video_title = ""
 
-    text_match = re.search(r'"contentText":\{"runs":(\[.*?\])\}', block)
-    if text_match:
-        try:
-            runs = json.loads(text_match.group(1))
-            text = "".join(run.get("text", "") for run in runs)
-            if text.strip():
-                first_line = text.strip().splitlines()[0]
-        except Exception:
-            pass
+    if renderer == "sharedPostRenderer":
+        post_type, recreatable = "shared", False
+    elif "quizRenderer" in attachment:
+        post_type, recreatable = "quiz", False
+    elif "pollRenderer" in attachment:
+        choices = attachment["pollRenderer"].get("choices") or []
+        for c in choices:
+            cands = image_candidates(c.get("image"))
+            if cands:
+                images.append(cands)
+        post_type = "image_poll" if images else "poll"
+        recreatable = False
+    elif "backstageImageRenderer" in attachment:
+        cands = image_candidates(attachment["backstageImageRenderer"].get("image"))
+        if cands:
+            images.append(cands)
+        post_type, recreatable = "post", True
+    elif "postMultiImageRenderer" in attachment:
+        for item in attachment["postMultiImageRenderer"].get("images") or []:
+            cands = image_candidates((item.get("backstageImageRenderer") or {}).get("image"))
+            if cands:
+                images.append(cands)
+        post_type, recreatable = "post", True
+    elif "videoRenderer" in attachment:
+        vr = attachment["videoRenderer"]
+        video_id = vr.get("videoId") or ""
+        video_title = "".join(r.get("text", "") for r in text_runs(vr.get("title")))
+        post_type, recreatable = "post", bool(video_id)
+    elif not attachment:
+        post_type, recreatable = "post", bool(text.strip())
+    else:
+        # Unknown attachment type: don't try to recreate, just link to it.
+        post_type, recreatable = "post", False
 
-    candidates = []
-
-    for m in re.finditer(r'"url":"(https:[^"]+)"(?:[^{}]{0,300}?"width":(\d+))?(?:[^{}]{0,300}?"height":(\d+))?', block):
-        raw_url = m.group(1)
-
-        try:
-            url = json.loads(f'"{raw_url}"')
-        except Exception:
-            url = raw_url.replace("\\u0026", "&").replace("\\/", "/")
-
-        url = html_lib.unescape(url)
-
-        width = int(m.group(2) or 0)
-        height = int(m.group(3) or 0)
-
-        if not (
-            "ytimg.com" in url
-            or "ggpht.com" in url
-            or "googleusercontent.com" in url
-        ):
-            continue
-
-        if any(bad in url.lower() for bad in ["favicon", "avatar"]):
-            continue
-
-        if width and height and (width < 200 or height < 100):
-            continue
-
-        score = width * height
-        candidates.append((score, url))
-
-    image_url = ""
-    if candidates:
-        candidates.sort(reverse=True)
-        image_url = candidates[0][1]
-
-    post_type = detect_post_type(block, candidates)
-
-    has_ghost_domain_link = bool(ghost_domain) and ghost_domain in block.lower()
+    has_ghost_domain_link = bool(ghost_domain) and ghost_domain in json.dumps(post).lower()
 
     print(json.dumps({
         "post_id": post_id,
         "first_line": first_line,
-        "image_url": image_url,
         "post_type": post_type,
+        "recreatable": recreatable,
+        "body_html": runs_to_html(runs) if recreatable else "",
+        # One line per image (in post order), each a space-separated list of
+        # download candidates, best first.
+        "images": "\n".join(" ".join(c) for c in images),
+        "video_id": video_id,
+        "video_title": video_title,
         "has_ghost_domain_link": has_ghost_domain_link,
     }, ensure_ascii=False))
 PY
 )
-
-rm -f "$HTML_TMP"
 
 if [[ "${#POST_ROWS[@]}" -eq 0 ]]; then
   echo "No YouTube Community posts found."
   exit 1
 fi
 
-TOKEN="$(make_ghost_token)"
 NEW_COUNT=0
+ICON_RESOLVED=0
+ICON_URL=""
 
 for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
   ROW="${POST_ROWS[$i]}"
 
   POST_ID="$(printf '%s' "$ROW" | json_get "['post_id']")"
-  RAW_FIRST_LINE="$(printf '%s' "$ROW" | json_get "['first_line']")"
-  POST_IMAGE_URL="$(printf '%s' "$ROW" | json_get "['image_url']")"
-  POST_TYPE="$(printf '%s' "$ROW" | json_get "['post_type']")"
-  HAS_GHOST_DOMAIN_LINK="$(printf '%s' "$ROW" | json_get "['has_ghost_domain_link']")"
 
   if grep -Fxq "$POST_ID" "$SEEN_FILE"; then
     continue
@@ -268,8 +424,19 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
     continue
   fi
 
+  RAW_FIRST_LINE="$(printf '%s' "$ROW" | json_get "['first_line']")"
+  POST_TYPE="$(printf '%s' "$ROW" | json_get "['post_type']")"
+  RECREATABLE="$(printf '%s' "$ROW" | json_get "['recreatable']")"
+  BODY_TEXT_HTML="$(printf '%s' "$ROW" | json_get "['body_html']")"
+  VIDEO_ID="$(printf '%s' "$ROW" | json_get "['video_id']")"
+  VIDEO_TITLE="$(printf '%s' "$ROW" | json_get "['video_title']")"
+  HAS_GHOST_DOMAIN_LINK="$(printf '%s' "$ROW" | json_get "['has_ghost_domain_link']")"
+  IMAGE_CANDIDATES=()
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && IMAGE_CANDIDATES+=("$line")
+  done < <(printf '%s' "$ROW" | json_get "['images']")
+
   RAW_FIRST_LINE="${RAW_FIRST_LINE:-View this YouTube Community post.}"
-  POST_IMAGE_URL="${POST_IMAGE_URL:-}"
   POST_TYPE="${POST_TYPE:-post}"
 
   case "$POST_TYPE" in
@@ -297,40 +464,87 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
     continue
   fi
 
-  EXCERPT="$(printf '%s' "$RAW_FIRST_LINE" | truncate_300)"
-  EXCERPT_HTML="$(printf '%s' "$EXCERPT" | html_escape)"
+  # Fresh token per post: image downloads/uploads can outlast a 5-minute token.
+  TOKEN="$(make_ghost_token)"
+
+  if [[ "$ICON_RESOLVED" -eq 0 ]]; then
+    ICON_URL="$(resolve_bookmark_icon)"
+    ICON_RESOLVED=1
+  fi
 
   POST_URL="https://www.youtube.com/post/${POST_ID}?ref=${GHOST_DOMAIN}"
+  echo "Detected $POST_TYPE (recreatable: $RECREATABLE, images: ${#IMAGE_CANDIDATES[@]}): $POST_URL"
+
+  # Re-host the post's images on Ghost at full resolution, in post order.
+  GHOST_IMAGES=()
+  for idx in "${!IMAGE_CANDIDATES[@]}"; do
+    img_url="$(rehost_image "${IMAGE_CANDIDATES[$idx]}" "yt-post-${POST_ID}-$((idx + 1))")"
+    [[ -n "$img_url" ]] && GHOST_IMAGES+=("$img_url")
+  done
+
+  FEATURE_IMAGE=""
+  if [[ "${#GHOST_IMAGES[@]}" -gt 0 ]]; then
+    FEATURE_IMAGE="${GHOST_IMAGES[0]}"
+    echo "Cover image: $FEATURE_IMAGE"
+  fi
+
+  EXCERPT="$(printf '%s' "$RAW_FIRST_LINE" | truncate_300)"
+  EXCERPT_HTML="$(printf '%s' "$EXCERPT" | html_escape)"
   POST_URL_HTML="$(printf '%s' "$POST_URL" | html_escape)"
   TYPE_LABEL_HTML="$(printf '%s' "$TYPE_LABEL" | html_escape)"
 
-  THUMBNAIL_FOR_CARD="$BOOKMARK_THUMBNAIL"
-  if [[ -n "$POST_IMAGE_URL" ]]; then
-    THUMBNAIL_FOR_CARD="$POST_IMAGE_URL"
-    echo "Detected $POST_TYPE with YouTube image for cover: $POST_IMAGE_URL"
-  else
-    echo "Detected $POST_TYPE with no YouTube image: $POST_URL"
+  ICON_HTML=""
+  if [[ -n "$ICON_URL" ]]; then
+    ICON_HTML="<img class=\"kg-bookmark-icon\" src=\"$(printf '%s' "$ICON_URL" | html_escape)\" alt=\"\">"
   fi
 
-  THUMBNAIL_FOR_CARD_HTML="$(printf '%s' "$THUMBNAIL_FOR_CARD" | html_escape)"
+  THUMBNAIL_FOR_CARD="${FEATURE_IMAGE:-$BOOKMARK_THUMBNAIL}"
+  THUMBNAIL_HTML=""
+  if [[ -n "$THUMBNAIL_FOR_CARD" ]]; then
+    THUMBNAIL_HTML="
+    <div class=\"kg-bookmark-thumbnail\">
+      <img src=\"$(printf '%s' "$THUMBNAIL_FOR_CARD" | html_escape)\" alt=\"\" onerror=\"this.style.display = 'none'\">
+    </div>"
+  fi
 
-  HTML_BODY="
+  BOOKMARK_HTML="
 <figure class=\"kg-card kg-bookmark-card\">
   <a class=\"kg-bookmark-container\" href=\"${POST_URL_HTML}\">
     <div class=\"kg-bookmark-content\">
       <div class=\"kg-bookmark-title\">${TYPE_LABEL_HTML}</div>
       <div class=\"kg-bookmark-description\">${EXCERPT_HTML}</div>
       <div class=\"kg-bookmark-metadata\">
-        <img class=\"kg-bookmark-icon\" src=\"${BOOKMARK_ICON}\" alt=\"\">
+        ${ICON_HTML}
         <span class=\"kg-bookmark-author\">YouTube</span>
         <span class=\"kg-bookmark-publisher\">Joel Kalich</span>
       </div>
-    </div>
-    <div class=\"kg-bookmark-thumbnail\">
-      <img src=\"${THUMBNAIL_FOR_CARD_HTML}\" alt=\"\" onerror=\"this.style.display = 'none'\">
-    </div>
+    </div>${THUMBNAIL_HTML}
   </a>
 </figure>"
+
+  if [[ "$RECREATABLE" == "True" ]]; then
+    # Recreate the post in Ghost: text, attached video, any images after the
+    # first (the first is the cover), then a link back to the original.
+    HTML_BODY="$BODY_TEXT_HTML"
+
+    if [[ -n "$VIDEO_ID" ]]; then
+      VIDEO_TITLE_HTML="$(printf '%s' "${VIDEO_TITLE:-YouTube video}" | html_escape)"
+      HTML_BODY+="
+<figure class=\"kg-card kg-embed-card\"><iframe width=\"200\" height=\"113\" src=\"https://www.youtube.com/embed/${VIDEO_ID}?feature=oembed\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen title=\"${VIDEO_TITLE_HTML}\"></iframe></figure>"
+    fi
+
+    for img_url in "${GHOST_IMAGES[@]:1}"; do
+      HTML_BODY+="
+<figure class=\"kg-card kg-image-card\"><img src=\"$(printf '%s' "$img_url" | html_escape)\" class=\"kg-image\" alt=\"\" loading=\"lazy\"></figure>"
+    done
+
+    HTML_BODY+="
+<hr>
+<p>Originally posted on YouTube:</p>
+$BOOKMARK_HTML"
+  else
+    HTML_BODY="$BOOKMARK_HTML"
+  fi
 
   TITLE_JSON="$(printf '%s' "$TITLE" | json_escape)"
   HTML_JSON="$(printf '%s' "$HTML_BODY" | json_escape)"
@@ -338,8 +552,8 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
   TAG_JSON="$(printf '%s' "$GHOST_TAG" | json_escape)"
   VISIBILITY_JSON="$(printf '%s' "$GHOST_VISIBILITY" | json_escape)"
 
-  if [[ -n "$POST_IMAGE_URL" ]]; then
-    FEATURE_IMAGE_JSON="$(printf '%s' "$POST_IMAGE_URL" | json_escape)"
+  if [[ -n "$FEATURE_IMAGE" ]]; then
+    FEATURE_IMAGE_JSON="$(printf '%s' "$FEATURE_IMAGE" | json_escape)"
   else
     FEATURE_IMAGE_JSON="null"
   fi

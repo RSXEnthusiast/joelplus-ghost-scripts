@@ -40,15 +40,20 @@ Checks YouTube for new Community posts and cross-posts them to Ghost.
 - Detects the YouTube post type and reflects it in the Ghost post title.
 - Tags Ghost posts with a specified tag.
 - Uses the first line of the YouTube post text as the Ghost subtitle.
-- Embeds the YouTube post as a Ghost bookmark card.
-- Extracts the first YouTube post image and uses it as the Ghost feature image.
+- Recreates text, image, multi-image, and video posts natively in Ghost:
+  - Post text becomes paragraphs (keeping links, bold, and italics).
+  - The first image (full resolution, uncropped) becomes the feature image; any further images go in the body.
+  - An attached video is embedded.
+  - A bookmark card linking to the original YouTube post goes at the bottom.
+- Polls, quizzes, shared posts, and anything it doesn't recognise are posted as just a bookmark card linking to YouTube (with the first image, if any, as the feature image).
+- Re-hosts post images on Ghost (falls back to linking YouTube's copy if the upload fails).
+- Uploads `YT_Icon.png` to Ghost once for the bookmark card icon.
 - Notifies Ghost members via email by publishing a draft, then changing the post to published.
 
 #### Known limitations
 
-- It does not fully replicate YouTube Community posts inside Ghost.
-  - Polls, quizzes, and other interactive post types would be silly to replicate, so instead it just links to YouTube.
-  - The logic could likely be updated to replicate text posts and image posts, and link to YouTube for interactive posts, but that is not implemented.
+- Polls, quizzes, and other interactive post types would be silly to replicate, so instead it just links to YouTube.
+- It reads YouTube's page data (`ytInitialData`), so a YouTube layout change can break it. Run with `--test` if posts stop coming through.
 
 ### Setup
 
@@ -67,10 +72,9 @@ Checks YouTube for new Community posts and cross-posts them to Ghost.
    - You can verify this by poking around in the F12 inspector while editing the newsletter setting in the admin settings, looking for the newsletter slug.
 5. Set `YOUTUBE_GHOST_TAG` if you want it to be different from the default.
 6. Set `YOUTUBE_GHOST_VISIBILITY` if you want the cross-posted Ghost posts to be something other than `public` (e.g. `members` or `paid`).
-7. Update the bookmark card URLs (`YOUTUBE_BOOKMARK_ICON` / `YOUTUBE_BOOKMARK_THUMBNAIL`).
-   - Icon: YouTube logo (included in repo)
-   - Thumbnail: default image if post is not an image post.
-   - You can probably generate these automatically by manually creating a draft post with a /bookmark card of an existing YouTube text post, then inspecting the element and copying the URLs of the images.
+7. Optionally set the bookmark card images (`YOUTUBE_BOOKMARK_ICON` / `YOUTUBE_BOOKMARK_THUMBNAIL`).
+   - Icon: leave unset and keep `YT_Icon.png` next to the script; it gets uploaded to Ghost automatically.
+   - Thumbnail: default image for the card when the post has no image. Leave unset for no thumbnail.
 
 #### Initialize and Test the script
 
