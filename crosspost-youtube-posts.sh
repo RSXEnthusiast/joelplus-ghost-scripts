@@ -381,6 +381,8 @@ for renderer, post in find_posts(data):
         poll_html = "".join(figures)
         if items:
             poll_html += "<ul>" + "".join(items) + "</ul>"
+        if poll_html:
+            poll_html = f"<h3>OPTIONS FOR THE {'QUIZ' if is_quiz else 'POLL'}</h3>" + poll_html
         if is_quiz:
             post_type = "quiz"
         else:
