@@ -351,16 +351,21 @@ for renderer, post in find_posts(data):
 
     if renderer == "sharedPostRenderer":
         post_type, recreatable = "shared", False
-    elif "quizRenderer" in attachment:
-        post_type, recreatable = "quiz", False
-    elif "pollRenderer" in attachment:
-        # Recreate the poll as a read-only list of its choices (image polls
-        # get an image card per choice, captioned with the choice text).
-        # Images are referenced by __YT_IMAGE_n__ placeholders that the bash
-        # side swaps for the re-hosted URLs.
-        choices = attachment["pollRenderer"].get("choices") or []
+    elif "quizRenderer" in attachment or "pollRenderer" in attachment:
+        # Recreate polls and quizzes as a read-only list of their choices
+        # (choices with images get an image card each, captioned with the
+        # choice text). Quiz answers are deliberately left out. Images are
+        # referenced by __YT_IMAGE_n__ placeholders that the bash side swaps
+        # for the re-hosted URLs.
+        is_quiz = "quizRenderer" in attachment
+        renderer_data = attachment["quizRenderer" if is_quiz else "pollRenderer"]
         items, figures = [], []
-        for c in choices:
+        for c in renderer_data.get("choices") or []:
+            # Unwrap {"somethingRenderer": {...}} wrappers if present.
+            if isinstance(c, dict) and len(c) == 1:
+                (only_key, only_val), = c.items()
+                if only_key.endswith("Renderer") and isinstance(only_val, dict):
+                    c = only_val
             label = html_lib.escape("".join(r.get("text", "") for r in text_runs(c.get("text"))).strip())
             cands = image_candidates(c.get("image"))
             if cands:
@@ -376,7 +381,10 @@ for renderer, post in find_posts(data):
         poll_html = "".join(figures)
         if items:
             poll_html += "<ul>" + "".join(items) + "</ul>"
-        post_type = "image_poll" if images else "poll"
+        if is_quiz:
+            post_type = "quiz"
+        else:
+            post_type = "image_poll" if images else "poll"
         recreatable = bool(poll_html)
     elif "backstageImageRenderer" in attachment:
         cands = image_candidates(attachment["backstageImageRenderer"].get("image"))
@@ -542,7 +550,7 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 
   if [[ "$RECREATABLE" == "True" ]]; then
     # Recreate the post in Ghost: text, attached video, all images (the first
-    # is also used as the cover) or the poll choices. A plain link back to the
+    # is also used as the cover) or the poll/quiz choices. A plain link back to the
     # original goes at the top, above a "RECREATION OF THE POST" header.
     HTML_BODY="$BODY_TEXT_HTML"
 
@@ -553,15 +561,19 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
     fi
 
     case "$POST_TYPE" in
-      poll|image_poll)
-        # Poll choice images are already placed in the body; fill them in.
+      poll|image_poll|quiz)
+        # Choice images are already placed in the body; fill them in.
         HTML_BODY="$(python3 -c '
 import html, sys
 body = sys.argv[1]
 for n, url in enumerate(sys.argv[2:], 1):
     body = body.replace(f"__YT_IMAGE_{n}__", html.escape(url, quote=True))
 print(body)' "$HTML_BODY" "${GHOST_IMAGES[@]}")"
-        LINK_TEXT="VOTE IN THE POLL"
+        if [[ "$POST_TYPE" == "quiz" ]]; then
+          LINK_TEXT="TAKE THE QUIZ"
+        else
+          LINK_TEXT="VOTE IN THE POLL"
+        fi
         ;;
       *)
         for img_url in "${GHOST_IMAGES[@]}"; do

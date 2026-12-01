@@ -46,14 +46,15 @@ Checks YouTube for new Community posts and cross-posts them to Ghost.
   - An attached video is embedded.
   - At the top, a plain "LINK TO POST ON YOUTUBE" link to the original, then a divider and a "RECREATION OF THE POST" header above the recreated content.
 - Recreates polls (including image polls) as a read-only list of the choices, with a "VOTE IN THE POLL" link to YouTube at the top (same layout as above).
-- Quizzes, shared posts, and anything it doesn't recognise are posted as just a bookmark card linking to YouTube (with the first image, if any, as the feature image).
+- Recreates quizzes the same way, as a list of the choices (without revealing the answer), with a "TAKE THE QUIZ" link to YouTube at the top.
+- Shared posts and anything it doesn't recognise are posted as just a bookmark card linking to YouTube (with the first image, if any, as the feature image).
 - Re-hosts post images on Ghost (falls back to linking YouTube's copy if the upload fails).
 - Uploads `YT_Icon.png` to Ghost once for the bookmark card icon.
 - Notifies Ghost members via email by publishing a draft, then changing the post to published.
 
 #### Known limitations
 
-- Polls are shown but can't be voted on in Ghost (and results aren't shown); viewers follow the link to vote. Quizzes just link to YouTube so the answer isn't given away.
+- Polls and quizzes are shown but can't be answered in Ghost (results and quiz answers aren't shown); viewers follow the link to vote or take the quiz.
 - It reads YouTube's page data (`ytInitialData`), so a YouTube layout change can break it. Run with `--test` if posts stop coming through.
 
 ### Setup
