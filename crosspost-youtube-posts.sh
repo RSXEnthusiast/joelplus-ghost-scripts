@@ -586,7 +586,10 @@ print(body)' "$HTML_BODY" "${GHOST_IMAGES[@]}")"
         fi
         ;;
       *)
-        if [[ "${#GHOST_IMAGES[@]}" -gt 0 ]]; then
+        if [[ "${#GHOST_IMAGES[@]}" -eq 1 ]]; then
+          HTML_BODY+="
+<h2>POST IMAGE</h2>"
+        elif [[ "${#GHOST_IMAGES[@]}" -gt 1 ]]; then
           HTML_BODY+="
 <h2>POST IMAGES</h2>"
         fi
