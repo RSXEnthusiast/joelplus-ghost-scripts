@@ -542,8 +542,8 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 
   if [[ "$RECREATABLE" == "True" ]]; then
     # Recreate the post in Ghost: text, attached video, all images (the first
-    # is also used as the cover) or the poll choices, then a plain link back
-    # to the original below a divider.
+    # is also used as the cover) or the poll choices. A plain link back to the
+    # original goes at the top, above a "RECREATION OF THE POST" header.
     HTML_BODY="$BODY_TEXT_HTML"
 
     if [[ -n "$VIDEO_ID" ]]; then
@@ -572,9 +572,10 @@ print(body)' "$HTML_BODY" "${GHOST_IMAGES[@]}")"
         ;;
     esac
 
-    HTML_BODY+="
+    HTML_BODY="<p><a href=\"${POST_URL_HTML}\">${LINK_TEXT}</a></p>
 <hr>
-<p><a href=\"${POST_URL_HTML}\">${LINK_TEXT}</a></p>"
+<h2>RECREATION OF THE POST</h2>
+${HTML_BODY}"
   else
     HTML_BODY="$BOOKMARK_HTML"
   fi
