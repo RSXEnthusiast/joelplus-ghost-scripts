@@ -345,6 +345,7 @@ for renderer, post in find_posts(data):
 
     attachment = post.get("backstageAttachment") or {}
     images = []
+    poll_html = ""
     video_id = ""
     video_title = ""
 
@@ -353,13 +354,30 @@ for renderer, post in find_posts(data):
     elif "quizRenderer" in attachment:
         post_type, recreatable = "quiz", False
     elif "pollRenderer" in attachment:
+        # Recreate the poll as a read-only list of its choices (image polls
+        # get an image card per choice, captioned with the choice text).
+        # Images are referenced by __YT_IMAGE_n__ placeholders that the bash
+        # side swaps for the re-hosted URLs.
         choices = attachment["pollRenderer"].get("choices") or []
+        items, figures = [], []
         for c in choices:
+            label = html_lib.escape("".join(r.get("text", "") for r in text_runs(c.get("text"))).strip())
             cands = image_candidates(c.get("image"))
             if cands:
                 images.append(cands)
+                caption = f"<figcaption>{label}</figcaption>" if label else ""
+                figures.append(
+                    f'<figure class="kg-card kg-image-card kg-card-hascaption">'
+                    f'<img src="__YT_IMAGE_{len(images)}__" class="kg-image" alt="{label}" loading="lazy">'
+                    f'{caption}</figure>'
+                )
+            elif label:
+                items.append(f"<li>{label}</li>")
+        poll_html = "".join(figures)
+        if items:
+            poll_html += "<ul>" + "".join(items) + "</ul>"
         post_type = "image_poll" if images else "poll"
-        recreatable = False
+        recreatable = bool(poll_html)
     elif "backstageImageRenderer" in attachment:
         cands = image_candidates(attachment["backstageImageRenderer"].get("image"))
         if cands:
@@ -389,7 +407,7 @@ for renderer, post in find_posts(data):
         "first_line": first_line,
         "post_type": post_type,
         "recreatable": recreatable,
-        "body_html": runs_to_html(runs) if recreatable else "",
+        "body_html": (runs_to_html(runs) + poll_html) if recreatable else "",
         # One line per image (in post order), each a space-separated list of
         # download candidates, best first.
         "images": "\n".join(" ".join(c) for c in images),
@@ -524,7 +542,8 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 
   if [[ "$RECREATABLE" == "True" ]]; then
     # Recreate the post in Ghost: text, attached video, all images (the first
-    # is also used as the cover), then a link back to the original.
+    # is also used as the cover) or the poll choices, then a plain link back
+    # to the original below a divider.
     HTML_BODY="$BODY_TEXT_HTML"
 
     if [[ -n "$VIDEO_ID" ]]; then
@@ -533,15 +552,29 @@ for (( i=${#POST_ROWS[@]}-1; i>=0; i-- )); do
 <figure class=\"kg-card kg-embed-card\"><iframe width=\"200\" height=\"113\" src=\"https://www.youtube.com/embed/${VIDEO_ID}?feature=oembed\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen title=\"${VIDEO_TITLE_HTML}\"></iframe></figure>"
     fi
 
-    for img_url in "${GHOST_IMAGES[@]}"; do
-      HTML_BODY+="
+    case "$POST_TYPE" in
+      poll|image_poll)
+        # Poll choice images are already placed in the body; fill them in.
+        HTML_BODY="$(python3 -c '
+import html, sys
+body = sys.argv[1]
+for n, url in enumerate(sys.argv[2:], 1):
+    body = body.replace(f"__YT_IMAGE_{n}__", html.escape(url, quote=True))
+print(body)' "$HTML_BODY" "${GHOST_IMAGES[@]}")"
+        LINK_TEXT="VOTE IN THE POLL"
+        ;;
+      *)
+        for img_url in "${GHOST_IMAGES[@]}"; do
+          HTML_BODY+="
 <figure class=\"kg-card kg-image-card\"><img src=\"$(printf '%s' "$img_url" | html_escape)\" class=\"kg-image\" alt=\"\" loading=\"lazy\"></figure>"
-    done
+        done
+        LINK_TEXT="LINK TO POST ON YOUTUBE"
+        ;;
+    esac
 
     HTML_BODY+="
 <hr>
-<p>Originally posted on YouTube:</p>
-$BOOKMARK_HTML"
+<p><a href=\"${POST_URL_HTML}\">${LINK_TEXT}</a></p>"
   else
     HTML_BODY="$BOOKMARK_HTML"
   fi
